@@ -1,0 +1,119 @@
+name: Automated Faceless Video Pipeline
+
+on:
+  schedule:
+    # Run daily at 14:00 UTC
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Video mode to generate and upload"
+        required: true
+        default: "roblox"
+        type: choice
+        options:
+          - roblox
+          - science
+          - documentary
+          - all
+      skip_upload:
+        description: "Skip YouTube & Instagram upload (preview artifact only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-video-pipeline
+  cancel-in-progress: false
+
+jobs:
+  generate-and-upload:
+    name: Generate & Upload Faceless Video(s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --python 3.11
+
+      - name: Run automated video pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ vars.YOUTUBE_PRIVACY_STATUS || 'unlisted' }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_GRAPH_BASE_URL: ${{ vars.IG_GRAPH_BASE_URL || 'https://graph.instagram.com/v22.0' }}
+          DISPATCH_MODE: ${{ inputs.mode || 'all' }}
+          SKIP_UPLOAD: ${{ inputs.skip_upload || 'false' }}
+        run: |
+          set -u
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "$DISPATCH_MODE" = "all" ]; then
+            MODES="roblox science documentary"
+          else
+            MODES="$DISPATCH_MODE"
+          fi
+
+          EXTRA_ARGS=""
+          if [ "$SKIP_UPLOAD" = "true" ]; then
+            EXTRA_ARGS="--skip-upload"
+          fi
+
+          FAILED=0
+          for MODE in $MODES; do
+            echo "=== Running mode: $MODE ==="
+            if ! uv run --no-sync python -X utf8 scripts/auto_video.py --mode "$MODE" $EXTRA_ARGS; then
+              echo "::error::Pipeline failed for mode=$MODE"
+              FAILED=1
+            fi
+          done
+          exit "$FAILED"
+
+      - name: Commit updated topic queues
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add roblox_topics.txt science_topics.txt documentary_topics.txt
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update topic queues [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push
+          else
+            echo "No topic queue changes to commit."
+          fi
+
+      - name: Upload generated videos as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-videos-${{ github.run_number }}
+          path: outputs/
+          if-no-files-found: warn
+          retention-days: 14
