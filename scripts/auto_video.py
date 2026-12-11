@@ -484,6 +484,120 @@ def _build_pollinations_clips(
     return materials_list
 
 
+def _build_local_image_clips(
+    task_id: str,
+    image_paths: list[Path],
+    target_size: tuple[int, int],
+    clip_duration: int,
+    min_total_duration: float,
+) -> list[MaterialInfo]:
+    """Normalize local scene images to target_size and render smooth Ken Burns zoom/pan clips."""
+    local_dir = Path(utils.storage_dir("local_videos", create=True)) / task_id
+    local_dir.mkdir(parents=True, exist_ok=True)
+
+    materials_list: list[MaterialInfo] = []
+    if not image_paths:
+        return materials_list
+
+    target_w, target_h = target_size
+    needed_clips = max(len(image_paths), int(np.ceil(min_total_duration / clip_duration)) + 1)
+
+    for idx in range(needed_clips):
+        src_path = image_paths[idx % len(image_paths)]
+        norm_path = local_dir / f"norm_{idx:03d}.png"
+        mp4_path = local_dir / f"scene_{idx:03d}.mp4"
+
+        with Image.open(src_path) as img:
+            rgb = img.convert("RGB")
+            src_w, src_h = rgb.size
+            scale = max(target_w / src_w, target_h / src_h)
+            resized_w = max(target_w, int(round(src_w * scale)))
+            resized_h = max(target_h, int(round(src_h * scale)))
+            rgb = rgb.resize((resized_w, resized_h), Image.Resampling.LANCZOS)
+            left = (resized_w - target_w) // 2
+            top = (resized_h - target_h) // 2
+            cropped = rgb.crop((left, top, left + target_w, top + target_h))
+            cropped.save(norm_path, format="PNG")
+
+        render_zoom_pan_clip(
+            image_path=norm_path,
+            output_mp4=mp4_path,
+            target_width=target_w,
+            target_height=target_h,
+            duration=float(clip_duration),
+            motion_index=idx,
+        )
+        materials_list.append(MaterialInfo(provider="local", url=f"{task_id}/{mp4_path.name}"))
+        norm_path.unlink(missing_ok=True)
+        if idx + 1 >= len(image_paths) and len(materials_list) * clip_duration >= min_total_duration:
+            break
+
+    return materials_list
+
+
+def load_story_bundle(bundle_path: Path) -> tuple[dict[str, Any], str | None, str | None]:
+    """Load a pre-built story.json bundle and local scene images."""
+    resolved = bundle_path if bundle_path.is_absolute() else (REPO_ROOT / bundle_path)
+    json_path = resolved / "story.json" if resolved.is_dir() else resolved
+    if not json_path.is_file():
+        raise FileNotFoundError(f"Story bundle file not found: {json_path}")
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Story bundle must be a JSON object: {json_path}")
+
+    bundle_mode = str(data.get("mode") or "").strip().lower() or None
+    bundle_topic = str(data.get("topic") or "").strip() or None
+    script = _clean_narration_script(str(data.get("script") or ""))
+    if not script:
+        raise ValueError(f"Story bundle has an empty script: {json_path}")
+
+    mode_for_tags = bundle_mode or "roblox"
+    required_tags = ["#Shorts"] if mode_for_tags in ("roblox", "science") else ["#Documentary"]
+    hashtags = _normalize_hashtags(data.get("hashtags", []), required_tags=required_tags)
+
+    title = str(data.get("title") or bundle_topic or json_path.parent.name).strip()[:100]
+    if mode_for_tags in ("roblox", "science") and "#shorts" not in title.lower():
+        suffix = " #Shorts"
+        title = title[: 100 - len(suffix)].rstrip() + suffix
+
+    description = str(data.get("description") or bundle_topic or title).strip()
+    scenes_rel = str(data.get("scenes_dir") or "scenes").strip()
+    scenes_dir = Path(scenes_rel)
+    if not scenes_dir.is_absolute():
+        scenes_dir = json_path.parent / scenes_dir
+
+    scene_images: list[Path] = []
+    if scenes_dir.is_dir():
+        allowed_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        scene_images = sorted(
+            p for p in scenes_dir.iterdir() if p.is_file() and p.suffix.lower() in allowed_exts
+        )
+
+    visual_prompts = [
+        str(p).strip() for p in (data.get("visual_prompts") or []) if str(p).strip()
+    ]
+    search_terms = [
+        str(t).strip() for t in (data.get("search_terms") or []) if str(t).strip()
+    ]
+
+    generated: dict[str, Any] = {
+        "script": script,
+        "title": title,
+        "description": description,
+        "hashtags": hashtags,
+        "visual_prompts": visual_prompts,
+        "search_terms": search_terms,
+        "scene_images": scene_images,
+    }
+    if data.get("voice_name"):
+        generated["voice_name"] = str(data["voice_name"]).strip()
+    if data.get("voice_rate") is not None:
+        generated["voice_rate"] = float(data["voice_rate"])
+
+    return generated, bundle_mode, bundle_topic
+
+
 # ---------------------------------------------------------------------------
 # Auto-uploaders (YouTube Data API v3 + Instagram Graph API)
 # ---------------------------------------------------------------------------
@@ -742,15 +856,16 @@ def upload_to_instagram(
 # ---------------------------------------------------------------------------
 
 
-def _configure_runtime() -> tuple[str, str]:
+def _configure_runtime(*, require_gemini: bool = True) -> tuple[str, str]:
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gemini_key:
+    if require_gemini and not gemini_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is required")
 
     pexels_key = os.environ.get("PEXELS_API_KEY", "").strip()
-    config.app["llm_provider"] = "gemini"
-    config.app["gemini_api_key"] = gemini_key
-    config.app["gemini_model_name"] = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    if gemini_key:
+        config.app["llm_provider"] = "gemini"
+        config.app["gemini_api_key"] = gemini_key
+        config.app["gemini_model_name"] = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
     config.app["subtitle_provider"] = "edge"
     if pexels_key:
         config.app["pexels_api_keys"] = [k.strip() for k in pexels_key.split(",") if k.strip()]
@@ -765,23 +880,35 @@ def _prepare_materials_and_params(
     task_id: str,
     pexels_key: str,
 ) -> VideoParams:
-    voice_name, voice_rate = DEFAULT_VOICES[mode]
+    default_voice_name, default_voice_rate = DEFAULT_VOICES[mode]
+    voice_name = str(generated.get("voice_name") or default_voice_name)
+    voice_rate = float(generated.get("voice_rate") or default_voice_rate)
     script = generated["script"]
     cpu_threads = max(2, min(4, os.cpu_count() or 2))
 
     if mode == "roblox":
-        prompts = generated["visual_prompts"] or [
-            f"3D blocky Roblox character dramatic scene, {topic}, vibrant cinematic game render"
-        ]
+        scene_images: list[Path] = list(generated.get("scene_images") or [])
         est_duration = max(50.0, len(script.split()) / 2.0 + 6.0)
-        local_materials = _build_pollinations_clips(
-            task_id=task_id,
-            prompts=prompts,
-            gen_size=(768, 1344),
-            target_size=(1080, 1920),
-            clip_duration=5,
-            min_total_duration=est_duration,
-        )
+        if scene_images:
+            local_materials = _build_local_image_clips(
+                task_id=task_id,
+                image_paths=scene_images,
+                target_size=(1080, 1920),
+                clip_duration=5,
+                min_total_duration=est_duration,
+            )
+        else:
+            prompts = generated["visual_prompts"] or [
+                f"3D blocky Roblox character dramatic scene, {topic}, vibrant cinematic game render"
+            ]
+            local_materials = _build_pollinations_clips(
+                task_id=task_id,
+                prompts=prompts,
+                gen_size=(768, 1344),
+                target_size=(1080, 1920),
+                clip_duration=5,
+                min_total_duration=est_duration,
+            )
         video_source = "local"
         video_terms = None
         if not local_materials:
@@ -952,27 +1079,39 @@ def _prepare_materials_and_params(
 
 
 def run_pipeline(
-    mode: str,
+    mode: str | None,
     *,
     topic_override: str | None = None,
+    bundle_path: Path | None = None,
     output_dir: Path,
     skip_upload: bool = False,
     keep_topic: bool = False,
 ) -> int:
-    queue_path = QUEUE_FILES[mode]
     remaining_lines: list[str] = []
 
-    if topic_override:
-        topic = topic_override.strip()
+    if bundle_path is not None:
+        generated, bundle_mode, bundle_topic = load_story_bundle(bundle_path)
+        mode = mode or bundle_mode or "roblox"
+        if mode not in QUEUE_FILES:
+            raise ValueError(f"Unsupported mode in bundle: {mode}")
+        topic = (topic_override or bundle_topic or bundle_path.stem).strip()
+        logger.info(f"Running mode={mode} from bundle={bundle_path} | topic={topic!r}")
+        _, pexels_key = _configure_runtime(require_gemini=False)
     else:
-        topic, remaining_lines = peek_next_topic(queue_path)
-        if not topic:
-            logger.warning(f"Queue file {queue_path.name} is empty; skipping mode={mode}.")
-            return 0
+        if not mode:
+            raise ValueError("mode is required when --bundle is not provided")
+        queue_path = QUEUE_FILES[mode]
+        if topic_override:
+            topic = topic_override.strip()
+        else:
+            topic, remaining_lines = peek_next_topic(queue_path)
+            if not topic:
+                logger.warning(f"Queue file {queue_path.name} is empty; skipping mode={mode}.")
+                return 0
 
-    logger.info(f"Running mode={mode} | topic={topic!r}")
-    gemini_key, pexels_key = _configure_runtime()
-    generated = generate_content_with_gemini(mode=mode, topic=topic, api_key=gemini_key)
+        logger.info(f"Running mode={mode} | topic={topic!r}")
+        gemini_key, pexels_key = _configure_runtime(require_gemini=True)
+        generated = generate_content_with_gemini(mode=mode, topic=topic, api_key=gemini_key)
 
     task_id = utils.get_uuid()
     local_task_dir = Path(utils.storage_dir("local_videos", create=True)) / task_id
@@ -1007,7 +1146,8 @@ def run_pipeline(
     logger.success(f"Final video saved: {final_mp4}")
 
     # Only dequeue the topic once video rendering succeeds so failed runs don't lose topics
-    if not topic_override and not keep_topic:
+    if bundle_path is None and not topic_override and not keep_topic:
+        queue_path = QUEUE_FILES[mode]
         save_remaining_topics(queue_path, remaining_lines)
         logger.info(f"Updated queue {queue_path.name}; remaining={len([l for l in remaining_lines if l.strip()])}")
 
@@ -1082,6 +1222,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional topic override (does not modify the queue .txt file).",
     )
     parser.add_argument(
+        "--bundle",
+        type=Path,
+        default=None,
+        help="Optional pre-built story bundle directory or story.json path.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=REPO_ROOT / "outputs",
@@ -1099,8 +1245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     mode = args.mode_flag or args.mode_pos
-    if not mode:
-        parser.error("Please specify a mode: roblox, science, or documentary")
+    if not mode and not args.bundle:
+        parser.error("Please specify a mode (roblox, science, or documentary) or --bundle")
     args.mode = mode
     return args
 
@@ -1110,6 +1256,7 @@ def main(argv: list[str] | None = None) -> int:
     return run_pipeline(
         mode=args.mode,
         topic_override=args.topic,
+        bundle_path=args.bundle,
         output_dir=args.output_dir,
         skip_upload=args.skip_upload,
         keep_topic=args.keep_topic,

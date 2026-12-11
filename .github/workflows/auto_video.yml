@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      bundle:
+        description: "Optional story bundle path (e.g. custom_stories/magadheera_roblox)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -72,17 +77,24 @@ jobs:
           IG_GRAPH_BASE_URL: ${{ vars.IG_GRAPH_BASE_URL || 'https://graph.instagram.com/v22.0' }}
           DISPATCH_MODE: ${{ inputs.mode || 'all' }}
           SKIP_UPLOAD: ${{ inputs.skip_upload || 'false' }}
+          DISPATCH_BUNDLE: ${{ inputs.bundle || '' }}
         run: |
           set -u
+          EXTRA_ARGS=""
+          if [ "$SKIP_UPLOAD" = "true" ]; then
+            EXTRA_ARGS="--skip-upload"
+          fi
+
+          if [ -n "$DISPATCH_BUNDLE" ]; then
+            echo "=== Running custom bundle: $DISPATCH_BUNDLE ==="
+            uv run --no-sync python -X utf8 scripts/auto_video.py --bundle "$DISPATCH_BUNDLE" $EXTRA_ARGS
+            exit $?
+          fi
+
           if [ "${{ github.event_name }}" = "schedule" ] || [ "$DISPATCH_MODE" = "all" ]; then
             MODES="roblox science documentary"
           else
             MODES="$DISPATCH_MODE"
-          fi
-
-          EXTRA_ARGS=""
-          if [ "$SKIP_UPLOAD" = "true" ]; then
-            EXTRA_ARGS="--skip-upload"
           fi
 
           FAILED=0
